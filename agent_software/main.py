@@ -1,8 +1,10 @@
 import os, json
 import envelope
+import session as session_store
 from openai import OpenAI
 from dotenv import load_dotenv
 from tools import all_tools_schema, available_functions
+from tools import query_sql
 
 load_dotenv()
 
@@ -38,9 +40,42 @@ SYSTEM_PROMPT = (
     "14. 口径要求的对象即使没有数据也必须点名：例如「所有商品」中某商品本月零销量、「所有客户」中某客户无订单，要在回答里写出这些对象的名字和 0，不能只说「另有 N 个」——点名不属于重复表格。"
 )
 
+# 多轮时追加在 system 末尾（单轮不走这段，评测条件不变）
+HISTORY_NOTE = (
+    "\n"
+    "\n"
+    "【本会话之前的轮次】上面是同一会话里更早几轮的问与答。注意：\n"
+    "- 里面的表格是**当时的快照**，只用来理解用户在说什么（「刚才那张」「这个」指的就是它）。\n"
+    "- 需要新数字时重新调用 query_sql，不要凭快照里的数作答。\n"
+    "- 用户没重新指明范围时，沿用他提问里出现过的口径。"
+)
 
-def run_agent(question: str) -> dict:
+
+def _record_round(session, question, out, start_idx):
+    """把本轮记进会话。session 为 None 时原样返回（单轮行为不变）。"""
+    if session is None:
+        return out
+    results = query_sql.get_query_results()[start_idx:]
+    rnd = session.add_round(session_store.Round(
+        question=question,
+        answer=out.get("answer"),
+        ok=bool(out.get("ok")),
+        error=out.get("error"),
+        steps=out.get("steps") or 0,
+        tokens=out.get("tokens") or 0,
+        tool_trace=out.get("tool_trace") or [],
+        results=results,
+    ))
+    out["results"] = results
+    out["display_id"] = (rnd.display or {}).get("result_id")
+    return out
+
+
+def run_agent(question: str, session=None) -> dict:
     """跑一次完整对话，返回回答与完整工具轨迹。
+
+    不传 session = 单轮（22 题评测与旧脚本走这条，行为不变）；
+    传 AgentSession = 多轮：把之前几轮压进 messages，并把本轮记进会话。
 
     返回：
         {
@@ -50,12 +85,17 @@ def run_agent(question: str) -> dict:
           "tokens": int,
           "tool_trace": [...],
           "error": str | None,
+          "results": [...],        # 仅多轮模式：本轮成功的查询结果
         }
     """
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": question},
-    ]
+    history = session.history_messages() if session is not None else []
+    messages = [{"role": "system",
+                 "content": SYSTEM_PROMPT + (HISTORY_NOTE if history else "")}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": question})
+
+    # 本轮结果的起点：之前轮次的结果留在缓存里，界面按轮取用
+    start_idx = len(query_sql.get_query_results()) if session is not None else 0
     tool_trace = []
     tokens = 0
     steps = 0
@@ -73,14 +113,14 @@ def run_agent(question: str) -> dict:
         msg = resp.choices[0].message
 
         if not msg.tool_calls:
-            return {
+            return _record_round(session, question, {
                 "ok": True,
                 "answer": msg.content,
                 "steps": steps,
                 "tokens": tokens,
                 "tool_trace": tool_trace,
                 "error": None,
-            }
+            }, start_idx)
 
         messages.append(msg)
 
@@ -135,14 +175,14 @@ def run_agent(question: str) -> dict:
                 "content": result,
             })
 
-    return {
+    return _record_round(session, question, {
         "ok": False,
         "answer": None,
         "steps": steps,
         "tokens": tokens,
         "tool_trace": tool_trace,
         "error": f"达到最大步数 {MAX_STEPS}，已停止",
-    }
+    }, start_idx)
 
 
 if __name__ == "__main__":
