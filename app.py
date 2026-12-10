@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "agent_software"))
 import gradio as gr
 
 from main import run_agent
+from session import AgentSession, pick_display
 from tools.query_sql import (
     set_db, get_query_results, get_result_by_id, clear_query_results,
 )
@@ -51,16 +52,11 @@ _LOADING = (
 _LOADING_MD = "正在查询中……"
 
 
-def _with_result_head(body: str) -> str:
-    """结果卡片的内嵌标题，和在输入卡里的「提问」同一位置。"""
-    return f"<div class='dsh-card-head'>结果</div>{body}"
-
-
-_RESULT_EMPTY = _with_result_head(_EMPTY)
-_RESULT_LOADING = _with_result_head(_LOADING)
+# 结果卡片现在用 Tab 承载，标题由 Tab 标签显示，所以内容里不再重复标题
+_RESULT_EMPTY = _EMPTY
+_RESULT_LOADING = _LOADING
 # 本次提问没有任何一条成功查询时显示的空态：不显示上一题残影，也不从回答里猜表
-_NO_RESULT = _with_result_head(
-    "<div class='dsh-empty'>本次没有可展示的成功查询结果</div>")
+_NO_RESULT = "<div class='dsh-empty'>本次没有可展示的成功查询结果</div>"
 
 CSS = """
 /* ───────── 设计变量 ───────── */
@@ -599,25 +595,26 @@ def _render_left(answer: str) -> str:
 
 
 def _render_cache(cached: dict) -> str:
-    """用缓存的结构化结果渲染左栏表格（优先于从 Agent 回答里抽表）。"""
+    """用缓存的结构化结果渲染表格（结果区与暂存区共用）。
+
+    走 CSS 类而不是内联颜色：主题（深浅色）由样式表决定。
+    """
     cols = cached.get("columns") or []
     rows = cached.get("rows") or []
     if not cols:
         return _EMPTY
-    th = "".join(
-        f"<th style='padding:8px 12px;background:#f6f8fa;border:1px solid #d0d7de;"
-        f"text-align:left;font-weight:600;white-space:nowrap'>{_inline(str(c))}</th>"
-        for c in cols
-    )
+    th = "".join(f"<th>{_inline(str(c))}</th>" for c in cols)
     trs = []
     for r in rows:
         tds = "".join(
-            f"<td style='padding:7px 12px;border:1px solid #d0d7de;white-space:nowrap'>"
-            f"{_inline(str(v))}</td>" for v in r
+            (f"<td class='num'>{_inline(str(v))}</td>"
+             if isinstance(v, (int, float)) or _NUM.match(str(v))
+             else f"<td>{_inline(str(v))}</td>")
+            for v in r
         )
         trs.append(f"<tr>{tds}</tr>")
-    return (f"<table style='border-collapse:collapse;font-size:13px;width:100%;margin:4px 0'>"
-            f"<thead><tr>{th}</tr></thead><tbody>{''.join(trs)}</tbody></table>")
+    return (f"<table class='dsh-table'><thead><tr>{th}</tr></thead>"
+            f"<tbody>{''.join(trs)}</tbody></table>")
 
 
 def _fmt_trace(tool_trace) -> str:
@@ -663,11 +660,144 @@ def _fmt_trace(tool_trace) -> str:
     return f"<div class='dsh-trace'>{''.join(parts)}</div>"
 
 
-# ────────────────────────── 交互逻辑 ──────────────────────────
+# ────────────────────────── 会话 / 暂存 状态 ──────────────────────────
+# 单用户、单会话：状态放在模块级变量里，刷新页面不丢，重启进程即失。
+# 暂存刻意独立于会话——「重置会话」不清它，只有「清空暂存」能清。
 
-def loading_state():
-    return (_RESULT_LOADING, _LOADING_MD, _LOADING, "",
-            gr.update(), "")
+SESSION = AgentSession()
+STASH = []                 # 每条：id / sql / columns / rows / total / truncated / role / title
+_stash_seq = 0
+_selected_id = None        # 「结果」区当前展示的 result_id（暂存按钮取它）
+_clear_armed = False       # 「清空暂存」的二次确认
+
+_CONV_EMPTY = ("<div class='dsh-empty'>还没有对话。"
+               "提问后这里会按顺序保留每一轮的问答。</div>")
+_CONV_LOADING = ("<div class='dsh-loading'>"
+                 "<span class='dsh-spinner'></span>正在查询中……</div>")
+_STASH_EMPTY = ("<div class='dsh-empty'>暂存是空的。"
+                "在「结果」里点「暂存」把当前这张表收进来。</div>")
+_EMPTY_HINT = ("<div class='dsh-meta dsh-meta-left'>"
+               "<span class='dsh-trunc'>请先输入问题</span></div>")
+
+
+# ────────────────────────── 渲染：对话流 ──────────────────────────
+
+def _render_conversation(error=None) -> str:
+    """右侧消息流：用户消息 + 助手消息，工具轨迹折在每条助手消息里。"""
+    parts = []
+    for r in SESSION.rounds:
+        parts.append(
+            "<div class='dsh-msg dsh-msg-user'>"
+            "<div class='dsh-msg-role'>你</div>"
+            f"<div class='dsh-msg-body'>{_inline(r.question)}</div>"
+            "</div>")
+        if r.answer:
+            body = _md_to_html(r.answer)
+        else:
+            body = (f"<p class='dsh-fail-step'>"
+                    f"{html.escape(r.error or '这一轮没有正常收尾')}</p>")
+        trace_html = _fmt_trace(r.tool_trace)
+        parts.append(
+            "<div class='dsh-msg dsh-msg-bot'>"
+            "<div class='dsh-msg-role'>助手</div>"
+            f"<div class='dsh-msg-body'>{body}</div>"
+            f"<div class='dsh-msg-meta'>{r.steps} 步 · {r.tokens:,} tokens</div>"
+            f"<details class='dsh-fold'><summary>工具轨迹"
+            f"（{len(r.tool_trace)} 次调用）</summary>{trace_html}</details>"
+            "</div>")
+    if error:
+        parts.append("<div class='dsh-msg dsh-msg-bot'>"
+                     f"<p class='dsh-fail-step'>运行出错：{html.escape(error)}</p></div>")
+    return "".join(parts) or _CONV_EMPTY
+
+
+# ────────────────────────── 渲染：暂存区 ──────────────────────────
+
+def _next_stash_id() -> str:
+    global _stash_seq
+    _stash_seq += 1
+    return f"s{_stash_seq}"
+
+
+STASH_TABLE_ROWS = 5        # 展开时最多显示几行数据
+SQL_PREVIEW_LEN = 68        # 收起态那行灰色 SQL 预览的长度
+
+
+def _stash_title(it) -> str:
+    """条目标题：用户备注优先，没备注就用 SQL 的第一行。"""
+    if it.get("title"):
+        return it["title"]
+    return " ".join((it.get("sql") or "").split())
+
+
+def _stash_table(result) -> str:
+    """展开时的数据区：表头 + 最多 5 行 + 一行全「…」提示"这不是全部"。"""
+    cols = result.get("columns") or []
+    rows = (result.get("rows") or [])[:STASH_TABLE_ROWS]
+    total = result.get("total") or 0
+    th = "".join(f"<th>{_inline(str(c))}</th>" for c in cols)
+    trs = []
+    for r in rows:
+        tds = "".join(
+            (f"<td class='num'>{_inline(str(v))}</td>"
+             if isinstance(v, (int, float)) or _NUM.match(str(v))
+             else f"<td>{_inline(str(v))}</td>")
+            for v in r)
+        trs.append(f"<tr>{tds}</tr>")
+    if total > len(rows):
+        trs.append("<tr class='dsh-anymore'>"
+                   + "".join("<td>…</td>" for _ in cols) + "</tr>")
+    return (f"<table class='dsh-table'><thead><tr>{th}</tr></thead>"
+            f"<tbody>{''.join(trs)}</tbody></table>")
+
+
+def _render_stash() -> str:
+    if not STASH:
+        return _STASH_EMPTY
+    parts = []
+    for it in STASH:
+        title = _stash_title(it)
+        sql_one = " ".join((it.get("sql") or "").split())
+        preview = (sql_one if len(sql_one) <= SQL_PREVIEW_LEN
+                   else sql_one[:SQL_PREVIEW_LEN] + "…")
+        # 有备注：标题一行 + SQL 预览一行；没备注：只显示 SQL，不重复两遍
+        second = (f"<div class='dsh-st-t2'>{html.escape(preview)}</div>"
+                  if it.get("title") else "")
+        parts.append(
+            f"<div class='dsh-st' data-id='{html.escape(it['id'])}'>"
+            "<div class='dsh-st-head'>"
+            "<span class='dsh-st-caret'>▸</span>"
+            "<div class='dsh-st-main'>"
+            f"<div class='dsh-st-t1'>{_inline(title)}</div>{second}"
+            "</div>"
+            f"<span class='dsh-st-count'>共 {it.get('total', 0)} 行</span>"
+            "<button class='dsh-st-btn'>备注</button>"
+            "<button class='dsh-st-menu'>▾</button>"
+            "</div>"
+            "<div class='dsh-st-body'>"
+            f"<div class='dsh-st-data'>{_stash_table(it)}</div>"
+            f"<div class='dsh-st-sql'>{html.escape(it.get('sql') or '')}</div>"
+            "</div>"
+            "</div>")
+    return "".join(parts)
+
+
+def _status(text: str) -> str:
+    return f"<div class='dsh-status'>{html.escape(text)}</div>" if text else ""
+
+
+# ────────────────────────── 交互 ──────────────────────────
+
+def loading_state(question):
+    """点「提问」后的第一帧：只有真的有问题才显示"正在查询中"。
+
+    空输入直接停在当前状态并提示，否则会先闪一下加载态、再因为早期返回而
+    卡在"正在查询中"（gr.update() 不会把加载文案覆盖掉）。
+    """
+    if not (question or "").strip():
+        conv, table, _trunc, selector, _stash = state_view()
+        return conv, table, _EMPTY_HINT, selector, ""
+    return (_CONV_LOADING, _RESULT_LOADING, "", gr.update(), "")
 
 
 def _selector_choices(results):
@@ -683,25 +813,39 @@ def _selector_choices(results):
     return choices
 
 
+def _selector_choices_all():
+    """结果下拉 = 轮次回溯器：**每轮只列一张表**（该轮声明为 display 的那条；
+    模型没声明就退回该轮最后一条成功查询），最新一轮在前。
+
+    暂存是另一码事：暂存解决"手工收藏 + 将来导出"，这里解决"往回翻对照"。
+    analysis / verification 的中间查询不进来，避免把下拉塞满噪音。
+    """
+    choices = []
+    for idx in range(len(SESSION.rounds), 0, -1):
+        rnd = SESSION.rounds[idx - 1]
+        r = pick_display(rnd.results)
+        if r is None or get_result_by_id(r["result_id"]) is None:
+            continue
+        sql = " ".join((r.get("sql") or "").split())
+        if len(sql) > 56:
+            sql = sql[:56] + "…"
+        tag = "" if (r.get("role") or "analysis") == "display" else " · 未声明 display"
+        choices.append((f"第 {idx} 轮 · 共 {r.get('total', 0)} 行{tag} · {sql}",
+                        r["result_id"]))
+    return choices
+
+
 def _pick_default(results):
     """默认展示哪一条：最后一个 display → 最后一个 analysis → 最后一次成功查询。
 
-    display 由模型在调用时显式声明（query_sql 的 role 参数）；
-    模型没声明就退回最后一条成功查询，行为不比改造前差。
+    与后端拼历史用的 session.pick_display 保持一致，避免"界面看到的"和
+    "模型记住的"不是同一张表。
     """
-    for role in ("display", "analysis"):
-        for r in reversed(results):
-            if (r.get("role") or "analysis") == role:
-                return r
-    return results[-1]
+    return pick_display(results)
 
 
-def _trunc_html(result, with_label=False):
-    """行数提示：只跟着当前选中的那条结果，不读全局状态。
-
-    with_label=True 时在同一行前面补上「展示哪一次查询」标题芯片，
-    这样标题和行数提示挨在一起，而不是分处两行。
-    """
+def _trunc_html(result):
+    """行数提示：只跟着当前选中的那条结果，不读全局状态。"""
     if not result:
         return ""
     total = result.get("total", 0)
@@ -713,86 +857,207 @@ def _trunc_html(result, with_label=False):
     if result.get("display_truncated"):
         spans.append(f"<span class='dsh-trunc'>界面只展示前 "
                      f"{len(result.get('rows') or [])} 行</span>")
-    chip = ("<span class='dsh-sel-chip'>展示哪一次查询</span>"
-            if with_label else "")
-    return f"<div class='dsh-meta dsh-meta-left'>{chip}{''.join(spans)}</div>"
+    return f"<div class='dsh-meta dsh-meta-left'>{''.join(spans)}</div>"
 
 
 def switch_result(result_id):
-    """下拉切换：只换左侧表格与行数提示，不动 Agent 的回答与上下文。"""
+    """下拉切换：只换左侧表格与行数提示，不动会话与历史。"""
+    global _selected_id
+    _selected_id = result_id
     result = get_result_by_id(result_id) if result_id is not None else None
     if not result:
         return _NO_RESULT, ""
-    return (_render_cache(result),
-            _trunc_html(result, with_label=len(get_query_results()) > 1))
+    return _render_cache(result), _trunc_html(result)
+
+
+def state_view():
+    """页面加载/刷新时按内存状态重画一次。
+
+    状态在服务端内存里（刷新不丢、重启才丢），所以刷新后界面得跟着回到
+    当前会话，而不是回到空页面。
+    """
+    results = SESSION.current_results()
+    n_all = len(_selector_choices_all())
+    if results:
+        selected = get_result_by_id(_selected_id) if _selected_id else None
+        selected = selected or pick_display(results)
+        table = _render_cache(selected)
+        trunc = _trunc_html(selected)
+        selector = gr.update(choices=_selector_choices_all(),
+                             value=(selected or {}).get("result_id"),
+                             visible=n_all > 1)
+    else:
+        table, trunc = _RESULT_EMPTY, ""
+        selector = gr.update(choices=_selector_choices_all(), value=None,
+                             visible=n_all > 1)
+    return (_render_conversation(), table, trunc, selector, _render_stash())
 
 
 def ask(question, db_label):
+    """一轮提问：跑 agent（带会话），把这一轮记进右侧消息流与左侧结果区。"""
+    global _selected_id
     question = (question or "").strip()
     if not question:
-        return (_RESULT_EMPTY, "**请先输入问题。**", _EMPTY_TRACE, "",
-                gr.update(), "")
+        conv, table, _trunc, selector, _stash = state_view()
+        return conv, table, _EMPTY_HINT, selector, ""
 
     db_key = "dirty" if "脏" in (db_label or "") else "clean"
     set_db(db_key)
-    clear_query_results()        # 开新题先清，避免沿用上一题结果
 
-    t0 = time.time()
+    error = None
     try:
-        result = run_agent(question)
+        result = run_agent(question, session=SESSION)
     except Exception as e:
-        err = f"{type(e).__name__}: {e}"
-        return (_RESULT_EMPTY, f"**运行出错**：`{err}`",
-                f"<div class='dsh-step dsh-fail-step'>{html.escape(err)}</div>",
-                "", gr.update(choices=[], value=None, visible=False), "")
-    elapsed = time.time() - t0
+        result = None
+        error = f"{type(e).__name__}: {e}"
 
-    full = result.get("answer") or "（模型没有返回内容）"
-    if not result.get("ok"):
-        full = f"> ⚠️ {result.get('error') or '未正常收尾'}\n\n{full}"
+    conv_html = _render_conversation(error=error)
+    if error or result is None:
+        return conv_html, _NO_RESULT, "", gr.update(choices=[], value=None,
+                                                    visible=False), ""
 
-    has_table = extract_first_table(full) is not None
-    text_only = strip_tables(full) if has_table else full
-    if has_table:
-        text_only = "> 表格见左侧「结果」区。\n\n" + text_only
-
-    steps = result.get("steps") or 0
-    tokens = result.get("tokens") or 0
-    # 底部只放"这次提问"的信息；行数提示跟着选中的查询走，不放在这里
-    meta = (f"<div class='dsh-meta'>"
-            f"<span>{'脏库' if db_key == 'dirty' else '干净库'}</span>"
-            f"<span>{steps} 步</span><span>{tokens:,} tokens</span>"
-            f"<span>{elapsed:.1f}s</span></div>")
-
-    results = get_query_results()
+    results = result.get("results") or []
     if not results:
-        # 没有任何成功查询：明确空态，不留上一题残影、也不从回答里猜表
-        return (_NO_RESULT, text_only,
-                _fmt_trace(result.get("tool_trace") or []), meta,
-                gr.update(choices=[], value=None, visible=False),
-                "<div class='dsh-meta'><span>本次没有成功的查询结果</span></div>")
+        _selected_id = None
+        return (conv_html, _NO_RESULT, "",
+                gr.update(choices=[], value=None, visible=False), "")
 
-    # 默认展示：模型声明为 display 的那条（没有就退回最后一条成功查询）
-    selected = _pick_default(results)
-    selector = gr.update(choices=_selector_choices(results),
-                         value=selected["result_id"],
-                         visible=len(results) > 1)
+    selected = pick_display(results)
+    _selected_id = selected.get("result_id")
+    n_all = len(_selector_choices_all())
+    selector = gr.update(choices=_selector_choices_all(),
+                         value=_selected_id,
+                         visible=n_all > 1)
+    return (conv_html, _render_cache(selected),
+            _trunc_html(selected),
+            selector, "")
 
-    return (_render_cache(selected), text_only,
-            _fmt_trace(result.get("tool_trace") or []), meta,
-            selector, _trunc_html(selected, with_label=len(results) > 1))
+
+def stash_add():
+    """把结果区当前这张表收进暂存。同一条不重复入库。"""
+    global _clear_armed
+    _clear_armed = False
+    if _selected_id is None:
+        return gr.update(), _status("结果区还没有查询，先提一个问题。")
+    result = get_result_by_id(_selected_id)
+    if not result:
+        return gr.update(), _status("这条结果已经不在缓存里了，重新问一次吧。")
+
+    key = (result.get("sql"), tuple(result.get("columns") or []),
+           len(result.get("rows") or []), result.get("total"))
+    for it in STASH:
+        if it.get("_key") == key:
+            return gr.update(), _status("这条已经暂存过了，没有重复添加。")
+
+    item = SESSION.stash_snapshot(result)
+    item["id"] = _next_stash_id()
+    item["result_id"] = _selected_id
+    item["_key"] = key
+    STASH.append(item)
+    return _render_stash(), _status(f"已暂存（当前共 {len(STASH)} 条）")
+
+
+def stash_remove(stash_id) -> str:
+    """从暂存里移出某条（不弹确认，需要的话再暂存回来）。返回提示文案。"""
+    global _clear_armed
+    _clear_armed = False
+    for i, it in enumerate(STASH):
+        if it["id"] == stash_id:
+            STASH.pop(i)
+            return f"已移出这一条（当前共 {len(STASH)} 条）。"
+    return "没找到这条暂存。"
+
+
+def stash_save_note(stash_id, note) -> str:
+    """给暂存条目起用户自己的代称。空值不写入（避免把标题改没了）。"""
+    text = (note or "").strip()
+    if not text:
+        return "备注不能为空，已保持原样。"
+    for it in STASH:
+        if it["id"] == stash_id:
+            it["title"] = text
+            return "备注已保存。"
+    return "没找到这条暂存。"
+
+
+def stash_apply(command):
+    """页面里就地操作的回调：{"act": "remove"|"rename", "id": ..., "title": ...}。
+
+    界面是乐观更新的（JS 已经先把文字改了/把卡片删了），所以这里不重画列表，
+    只同步服务端状态并回一句提示。
+    """
+    global _clear_armed
+    try:
+        cmd = json.loads(command or "{}")
+    except (TypeError, ValueError):
+        return gr.update(), _status("")
+    if not isinstance(cmd, dict):
+        return gr.update(), _status("")
+    _clear_armed = False
+    act = (cmd.get("act") or "").strip()
+    sid = cmd.get("id") or ""
+    if act == "remove":
+        return gr.update(), _status(stash_remove(sid))
+    if act == "rename":
+        return gr.update(), _status(stash_save_note(sid, cmd.get("title") or ""))
+    return gr.update(), _status("")
+
+
+def stash_clear():
+    """清空暂存：第一次点只是提示，第二次才真清（清空后无法恢复）。"""
+    global _clear_armed
+    if not STASH:
+        _clear_armed = False
+        return gr.update(), _status("暂存本来就是空的。")
+    if not _clear_armed:
+        _clear_armed = True
+        return (gr.update(),
+                _status(f"再点一次「清空暂存」确认——将清掉 {len(STASH)} 条，且无法恢复。"))
+    _clear_armed = False
+    STASH.clear()
+    return _render_stash(), _status("暂存已清空。")
+
+
+def reset_session():
+    """重置会话：清对话、清结果、清当前选择。**不动暂存**。"""
+    global _selected_id, _clear_armed
+    SESSION.clear()
+    clear_query_results()
+    _selected_id = None
+    _clear_armed = False
+    return ("", _CONV_EMPTY, _RESULT_EMPTY, "",
+            gr.update(choices=[], value=None, visible=False),
+            _status("会话已重置；暂存保留。"))
+
+
+def _initial_view():
+    """构造界面时的初始值：直接从内存状态取，保证一打开就是当前会话（而不是空页）。"""
+    results = SESSION.current_results()
+    selected = get_result_by_id(_selected_id) if _selected_id else None
+    if selected is None and results:
+        selected = pick_display(results)
+    n_all = len(_selector_choices_all())
+    return (
+        _render_conversation(),
+        _render_cache(selected) if selected else _RESULT_EMPTY,
+        _trunc_html(selected) if selected else "",
+        (selected or {}).get("result_id"),
+        n_all > 1,
+        _render_stash(),
+    )
 
 
 def build():
+    (init_conv, init_table, init_trunc, init_sel_value, init_sel_visible,
+     init_stash) = _initial_view()
     with gr.Blocks(title="Data Analyst Agent") as demo:
-        # ── 顶栏：标题 + 数据库胶囊 ──
         with gr.Row(equal_height=True, elem_classes=["dsh-header-row"]):
             with gr.Column(scale=4, min_width=380):
                 gr.HTML(
                     "<div class='dsh-header'>"
                     "<div class='dsh-title'>Data Analyst Agent</div>"
                     "<div class='dsh-sub'>基于 DeepSeek Function Calling 的自然语言数据分析："
-                    "由模型自己决定查哪些表、写什么 SQL。</div>"
+                    "由模型自己决定查哪些表、写什么 SQL。支持同一会话内追问。</div>"
                     "</div>",
                     elem_classes=["dsh-header-wrap"],
                 )
@@ -806,7 +1071,7 @@ def build():
                 )
 
         with gr.Row(equal_height=False):
-            # ── 左侧：输入 + 结果 ──
+            # ── 左侧：输入 + 结果卡片（Tab：结果 / 暂存） ──
             with gr.Column(scale=3, elem_classes=["dsh-left"]):
                 question = gr.Textbox(
                     label="提问",
@@ -817,48 +1082,239 @@ def build():
                 )
                 with gr.Row(elem_classes=["dsh-actions"]):
                     clear = gr.Button("清空", size="sm", scale=0)
+                    reset = gr.Button("重置会话", size="sm", scale=0)
                     submit = gr.Button("提问", variant="primary", size="sm", scale=0)
 
-                trunc = gr.HTML("", elem_classes=["dsh-trunc-wrap"])
-                selector = gr.Dropdown(
-                    show_label=False,
-                    choices=[],
-                    value=None,
-                    visible=False,
-                    interactive=True,
-                    elem_classes=["dsh-selector"],
-                )
-                left = gr.HTML(_RESULT_EMPTY, elem_classes=["scroll-area"])
+                with gr.Tabs(elem_classes=["dsh-result-tabs"]):
+                    with gr.Tab("结果"):
+                        # 行数提示和「暂存」按钮并成一行，左边提示、右边按钮
+                        with gr.Row(elem_classes=["dsh-card-head-row"]):
+                            with gr.Column(scale=8, min_width=0):
+                                trunc = gr.HTML(init_trunc,
+                                                elem_classes=["dsh-trunc-wrap"])
+                            with gr.Column(scale=1, min_width=86):
+                                stash_btn = gr.Button("暂存", size="sm")
+                        selector = gr.Dropdown(
+                            show_label=False,
+                            choices=_selector_choices_all(),
+                            value=init_sel_value,
+                            visible=init_sel_visible,
+                            interactive=True,
+                            elem_classes=["dsh-selector"],
+                        )
+                        left = gr.HTML(init_table, elem_classes=["scroll-area"])
+                    with gr.Tab("暂存"):
+                        with gr.Row(elem_classes=["dsh-actions"]):
+                            stash_clear_btn = gr.Button("清空暂存", size="sm", scale=0)
+                        stash_status = gr.HTML("")
+                        stash_html = gr.HTML(init_stash, elem_classes=["scroll-area"])
+                        # 这两个不出现在界面上：条目里的按钮通过一小段 JS 把指令写进来
+                        stash_cmd = gr.Textbox(value="", elem_id="dsh-stash-cmd",
+                                               elem_classes=["dsh-hidden"])
+                        stash_go = gr.Button("go", elem_id="dsh-stash-go",
+                                             elem_classes=["dsh-hidden"])
 
-            # ── 右侧：卡片切换 ──
+            # ── 右侧：完整对话流 ──
             with gr.Column(scale=2, elem_classes=["dsh-right"]):
-                with gr.Tabs():
-                    with gr.Tab("回复"):
-                        answer = gr.Markdown(_EMPTY_REPLY, elem_classes=["scroll-area"])
-                    with gr.Tab("工具轨迹"):
-                        trace = gr.HTML(_EMPTY_TRACE, elem_classes=["scroll-area"])
-                meta = gr.HTML(elem_classes=["dsh-meta-wrap"])
+                conv = gr.HTML(init_conv, elem_classes=["scroll-area"])
 
         gr.Markdown("#### 试试这些", elem_classes=["dsh-examples-title"])
         with gr.Row(elem_classes=["dsh-examples"]):
             for ex in EXAMPLES:
                 gr.Button(ex, size="sm").click(lambda x=ex: x, outputs=question)
 
-        _OUTS = [left, answer, trace, meta, selector, trunc]
-        submit.click(loading_state, outputs=_OUTS) \
+        _OUTS = [conv, left, trunc, selector, stash_status]
+        submit.click(loading_state, inputs=[question], outputs=_OUTS) \
               .then(ask, inputs=[question, db], outputs=_OUTS)
-        question.submit(loading_state, outputs=_OUTS) \
+        question.submit(loading_state, inputs=[question], outputs=_OUTS) \
                 .then(ask, inputs=[question, db], outputs=_OUTS)
 
         selector.change(switch_result, inputs=[selector], outputs=[left, trunc])
 
-        clear.click(
-            lambda: ("", _RESULT_EMPTY, _EMPTY_REPLY, _EMPTY_TRACE, "",
-                     gr.update(choices=[], value=None, visible=False), ""),
-            outputs=[question] + _OUTS,
-        )
+        # 清空：只清输入框
+        clear.click(lambda: "", outputs=[question])
+
+        # 重置会话：清对话与结果，保留暂存
+        reset.click(reset_session,
+                    outputs=[question, conv, left, trunc, selector, stash_status])
+
+        # 暂存
+        stash_btn.click(stash_add, outputs=[stash_html, stash_status])
+        stash_clear_btn.click(stash_clear, outputs=[stash_html, stash_status])
+        # 条目里的「备注 / ▾ → 移除」由页面 JS 写指令进来再点这个隐藏按钮
+        stash_go.click(stash_apply, inputs=[stash_cmd],
+                       outputs=[stash_html, stash_status])
+
+        # 页面加载/刷新：按内存状态重画（刷新不丢会话与暂存），顺带装好页面脚本
+        demo.load(state_view, js=STASH_JS,
+                  outputs=[conv, left, trunc, selector, stash_html])
 
     return demo
+
+
+# 暂存条目里的就地操作（展开/改名/移除）走这段页面脚本：
+# Gradio 的组件做不了"点一下就原地变输入框"，所以按钮点击在这里处理，
+# 需要落库的动作（改名、移除）通过隐藏的 Textbox + 隐藏 Button 回传。
+# 全部集中在这一个字符串里，Gradio 升级导致失效时只改这里。
+STASH_JS = r"""
+() => {
+  if (window.__dshStashReady) return;
+  window.__dshStashReady = true;
+
+  const send = (payload) => {
+    const el = document.querySelector('#dsh-stash-cmd textarea, #dsh-stash-cmd input');
+    const go = document.querySelector('#dsh-stash-go');
+    if (!el || !go) return;
+    const Proto = (el.tagName === 'TEXTAREA') ? HTMLTextAreaElement : HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(Proto.prototype, 'value').set;
+    setter.call(el, JSON.stringify(payload));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    setTimeout(() => go.click(), 60);
+  };
+
+  const finish = (btn, save) => {
+    const st = btn.closest('.dsh-st');
+    if (!st) return;
+    const input = st.querySelector('.dsh-t1-edit');
+    const old = st.querySelector('.dsh-st-t1');
+    btn.dataset.editing = '';
+    btn.textContent = '备注';
+    if (!input) return;
+    const v = (input.value || '').trim();
+    const t1 = document.createElement('div');
+    t1.className = 'dsh-st-t1';
+    t1.textContent = v || (old ? old.textContent : '');
+    input.replaceWith(t1);
+    if (save && v) send({ act: 'rename', id: st.dataset.id, title: v });
+  };
+
+  document.addEventListener('click', (ev) => {
+    const caret = ev.target.closest('.dsh-st-caret');
+    if (caret) { caret.closest('.dsh-st').classList.toggle('open'); return; }
+
+    const menuBtn = ev.target.closest('.dsh-st-menu');
+    if (menuBtn) {
+      const st = menuBtn.closest('.dsh-st');
+      const old = st.querySelector('.dsh-menu-pop');
+      if (old) { old.remove(); return; }
+      const pop = document.createElement('div');
+      pop.className = 'dsh-menu-pop';
+      const rm = document.createElement('button');
+      rm.textContent = '移除';
+      rm.onclick = () => { send({ act: 'remove', id: st.dataset.id }); st.remove(); };
+      pop.appendChild(rm);
+      st.appendChild(pop);
+      return;
+    }
+
+    const btn = ev.target.closest('.dsh-st-btn');
+    if (!btn) { 
+      const open = document.querySelector('.dsh-menu-pop');
+      if (open) open.remove();
+      return;
+    }
+    const st = btn.closest('.dsh-st');
+    if (!st) return;
+    if (btn.dataset.editing === '1') { finish(btn, true); return; }
+    const t1 = st.querySelector('.dsh-st-t1');
+    if (!t1) return;
+    const input = document.createElement('input');
+    input.className = 'dsh-t1-edit';
+    input.value = t1.textContent;
+    t1.replaceWith(input);
+    input.focus(); input.select();
+    btn.dataset.editing = '1';
+    btn.textContent = '确定';
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finish(btn, true); }
+      if (e.key === 'Escape') { finish(btn, false); }
+    });
+  });
+}
+"""
+
+
+# 多轮 / 暂存新增的样式；老样式仍在 CSS 里，等前端统一整理
+EXTRA_CSS = """
+.dsh-card-head-row { align-items: center !important; gap: 8px !important;
+  margin-bottom: 4px; }
+.dsh-card-head-row .dsh-trunc-wrap { margin: 0 !important; }
+.dsh-card-head-row button { width: 100% !important; }
+.dsh-selector .wrap-inner { padding-right: 30px !important; }
+.dsh-selector input { padding-right: 28px !important; min-width: 0 !important;
+  text-overflow: ellipsis; }
+.dsh-right .block.scroll-area {
+  background: var(--dsh-card) !important;
+  border: 1px solid var(--dsh-border) !important;
+  border-radius: var(--dsh-radius) !important;
+  height: var(--dsh-result-h) !important;
+  box-shadow: var(--dsh-shadow) !important;
+}
+.dsh-result-tabs .block.scroll-area { height: var(--dsh-result-h) !important; }
+.dsh-msg { padding: 10px 0; border-bottom: 1px dashed var(--dsh-border); }
+.dsh-msg:last-child { border-bottom: none; }
+.dsh-msg-role { font-size: 11px; font-weight: 600; color: var(--dsh-muted);
+  letter-spacing: .5px; margin-bottom: 2px; }
+.dsh-msg-body { font-size: 13.5px; line-height: 1.7; color: var(--dsh-text); }
+.dsh-msg-user .dsh-msg-body { background: var(--dsh-accent-soft);
+  border-radius: 8px; padding: 6px 10px; }
+.dsh-msg-meta { font-size: 11.5px; color: var(--dsh-muted); margin-top: 4px; }
+.dsh-fold { margin-top: 6px; }
+.dsh-fold summary { font-size: 12px; color: var(--dsh-muted); cursor: pointer; }
+.dsh-hidden { display: none !important; }
+.dsh-st { position: relative; border: 1px solid var(--dsh-border); border-radius: 10px;
+  background: var(--dsh-card); margin-bottom: 10px; }
+.dsh-st-head { display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px 8px 12px; min-height: 46px; }
+.dsh-st-caret { flex: 0 0 18px; width: 18px; text-align: center; font-size: 13px;
+  color: var(--dsh-muted); cursor: pointer; user-select: none;
+  transition: transform .15s; }
+.dsh-st.open .dsh-st-caret { transform: rotate(90deg); }
+.dsh-st-main { flex: 1 1 auto; min-width: 0; }
+.dsh-st-t1 { font-size: 13px; font-weight: 600; color: var(--dsh-text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.dsh-st-t2 { margin-top: 1px; font-size: 11.5px; color: var(--dsh-muted);
+  font-family: ui-monospace, Consolas, monospace; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.dsh-st-count { flex: 0 0 auto; font-size: 11.5px; color: var(--dsh-muted);
+  background: var(--dsh-soft); border: 1px solid var(--dsh-border);
+  border-radius: 999px; padding: 1px 8px; }
+.dsh-st-btn { flex: 0 0 auto; font-size: 12px; padding: 3px 10px; border-radius: 7px;
+  border: 1px solid var(--dsh-border-strong); background: var(--dsh-card);
+  color: var(--dsh-muted); cursor: pointer; }
+.dsh-st-btn:hover { color: var(--dsh-accent); border-color: var(--dsh-accent); }
+.dsh-st-menu { flex: 0 0 auto; width: 28px; height: 28px; padding: 0; font-size: 15px;
+  line-height: 1; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--dsh-muted); cursor: pointer; }
+.dsh-st-menu:hover { background: var(--dsh-soft); color: var(--dsh-text); }
+.dsh-t1-edit { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600;
+  padding: 2px 8px; border-radius: 7px; border: 1px solid var(--dsh-accent);
+  background: var(--dsh-card); color: var(--dsh-text); outline: none; }
+.dsh-st-body { display: none; border-top: 1px solid var(--dsh-border);
+  height: 300px; overflow: hidden; border-radius: 0 0 10px 10px; }
+.dsh-st.open .dsh-st-body { display: flex; flex-direction: column; }
+.dsh-st-data { flex: 7 1 0; min-height: 0; overflow: auto; }
+.dsh-st-sql { flex: 3 1 0; min-height: 0; overflow: auto;
+  border-top: 1px solid var(--dsh-border); background: var(--dsh-code-bg);
+  font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.5;
+  padding: 7px 10px; white-space: pre-wrap; word-break: break-all;
+  color: var(--dsh-text); }
+.dsh-st-data .dsh-table { width: 100%; }
+.dsh-st-data .dsh-table th { position: sticky; top: 0; z-index: 1; }
+.dsh-st-data .dsh-table th, .dsh-st-data .dsh-table td { padding: 4px 10px; }
+/* 省略号行钉在底部：数据滚到哪它都在，随时提醒"没显示全" */
+.dsh-anymore td { position: sticky; bottom: 0; background: var(--dsh-card);
+  color: var(--dsh-muted); text-align: center; letter-spacing: 2px;
+  box-shadow: 0 -1px 0 var(--dsh-border); }
+.dsh-menu-pop { position: absolute; right: 10px; top: 46px; z-index: 20;
+  background: var(--dsh-card); border: 1px solid var(--dsh-border); border-radius: 9px;
+  box-shadow: 0 8px 24px rgba(17,24,39,.14); padding: 4px; min-width: 104px; }
+.dsh-menu-pop button { display: block; width: 100%; text-align: left; font-size: 12.5px;
+  padding: 6px 10px; border: none; background: transparent; color: #c0392b;
+  border-radius: 6px; cursor: pointer; }
+.dsh-menu-pop button:hover { background: var(--dsh-soft); }
+.dsh-status { font-size: 12.5px; color: var(--dsh-accent); padding: 2px 2px 6px; }
+"""
 
 
 if __name__ == "__main__":
@@ -867,4 +1323,4 @@ if __name__ == "__main__":
     _port = int(os.getenv("GRADIO_SERVER_PORT", os.getenv("PORT", "7860")))
     build().queue(default_concurrency_limit=1).launch(
         server_name=_host, server_port=_port,
-        theme=gr.themes.Soft(), css=CSS)
+        theme=gr.themes.Soft(), css=CSS + EXTRA_CSS)
