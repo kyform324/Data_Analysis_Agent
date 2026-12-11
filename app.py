@@ -760,15 +760,17 @@ def _render_stash() -> str:
         sql_one = " ".join((it.get("sql") or "").split())
         preview = (sql_one if len(sql_one) <= SQL_PREVIEW_LEN
                    else sql_one[:SQL_PREVIEW_LEN] + "…")
-        # 有备注：标题一行 + SQL 预览一行；没备注：只显示 SQL，不重复两遍
-        second = (f"<div class='dsh-st-t2'>{html.escape(preview)}</div>"
-                  if it.get("title") else "")
+        # 灰字 SQL 预览永远渲染，没备注时用 CSS 隐藏（标题本身已经是 SQL，不重复）。
+        # 这样改完备注只要去掉 untitled 标记，那一行就自然露出来，不用重画整个列表。
+        named = bool(it.get("title"))
+        cls = "dsh-st" if named else "dsh-st dsh-st-untitled"
         parts.append(
-            f"<div class='dsh-st' data-id='{html.escape(it['id'])}'>"
+            f"<div class='{cls}' data-id='{html.escape(it['id'])}'>"
             "<div class='dsh-st-head'>"
             "<span class='dsh-st-caret'>▸</span>"
             "<div class='dsh-st-main'>"
-            f"<div class='dsh-st-t1'>{_inline(title)}</div>{second}"
+            f"<div class='dsh-st-t1'>{_inline(title)}</div>"
+            f"<div class='dsh-st-t2'>{html.escape(preview)}</div>"
             "</div>"
             f"<span class='dsh-st-count'>共 {it.get('total', 0)} 行</span>"
             "<button class='dsh-st-btn'>备注</button>"
@@ -1185,7 +1187,10 @@ STASH_JS = r"""
     t1.className = 'dsh-st-t1';
     t1.textContent = v || (old ? old.textContent : '');
     input.replaceWith(t1);
-    if (save && v) send({ act: 'rename', id: st.dataset.id, title: v });
+    if (save && v) {
+      st.classList.remove('dsh-st-untitled');
+      send({ act: 'rename', id: st.dataset.id, title: v });
+    }
   };
 
   document.addEventListener('click', (ev) => {
@@ -1276,6 +1281,8 @@ EXTRA_CSS = """
 .dsh-st-t2 { margin-top: 1px; font-size: 11.5px; color: var(--dsh-muted);
   font-family: ui-monospace, Consolas, monospace; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
+/* 没起名字时标题就是 SQL，灰字预览藏起来；改完备注会去掉这个类，它就露出来 */
+.dsh-st-untitled .dsh-st-t2 { display: none; }
 .dsh-st-count { flex: 0 0 auto; font-size: 11.5px; color: var(--dsh-muted);
   background: var(--dsh-soft); border: 1px solid var(--dsh-border);
   border-radius: 999px; padding: 1px 8px; }
